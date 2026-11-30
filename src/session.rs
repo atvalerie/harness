@@ -12,6 +12,20 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalState {
+    pub goal: String,
+    pub status: String,
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub last_progress: Option<String>,
+    #[serde(default)]
+    pub last_remaining: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
@@ -36,6 +50,8 @@ pub struct SessionSnapshot {
     pub todos: Vec<TodoItem>,
     #[serde(default)]
     pub plan_mode: bool,
+    #[serde(default)]
+    pub goal: Option<GoalState>,
 }
 
 fn default_schema_version() -> u32 {

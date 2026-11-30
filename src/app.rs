@@ -123,6 +123,8 @@ pub struct App {
     /// has reached the approval UI.
     tool_turn_stream_finished: bool,
     tool_turn_failed: bool,
+    /// Runtime-only grants for the remainder of this process/session. Keys are
+    /// canonical public tool names, not arguments or display labels.
     pub session_allowed_tools: HashSet<String>,
     pub modal_scroll: usize,
 
@@ -157,6 +159,8 @@ pub struct App {
     pub status_message: Option<String>,
     pub should_quit: bool,
     pub pending_generation_after_compaction: bool,
+    pub pending_goal_evaluation: bool,
+    pub goal: Option<session::GoalState>,
     pub pending_todo_notice: Option<String>,
     pub session_path: Option<std::path::PathBuf>,
     /// Runtime-only exclusive ownership of the active saved session.
@@ -346,6 +350,8 @@ impl App {
             should_quit: false,
             auto_mode: false,
             pending_generation_after_compaction: false,
+            pending_goal_evaluation: false,
+            goal: None,
             pending_todo_notice: None,
             session_path,
             session_lock: None,
@@ -543,12 +549,28 @@ impl App {
         self.context_tokens_estimated = true;
     }
 
-    fn effective_system_instruction(&self) -> String {
+    pub fn effective_system_instruction(&self) -> String {
         let mut instruction = crate::prompts::compose(
             &self.config.system_instruction,
             &self.project_instructions,
             self.plan_mode,
         );
+        if let Some(goal) = &self.goal {
+        if goal.status == "active" {
+            instruction.push_str("\n\n--- BEGIN Persistent goal ---\n");
+                instruction.push_str("Keep working toward this objective until it is achieved, concretely blocked, cancelled, or the harness resource limit is reached. A completion claim is not a terminal decision; the harness evaluates it.\nObjective: ");
+                instruction.push_str(&goal.goal);
+                if !goal.constraints.is_empty() {
+                    instruction.push_str("\nConstraints:\n");
+                    instruction.push_str(&goal.constraints.join("\n"));
+                }
+                if !goal.last_remaining.is_empty() {
+                    instruction.push_str("\nKnown remaining work:\n");
+                    instruction.push_str(&goal.last_remaining.join("\n"));
+                }
+                instruction.push_str("\n--- END Persistent goal ---");
+            }
+        }
         if let Some(session_instruction) = self
             .session_instruction
             .as_deref()
@@ -791,7 +813,8 @@ impl App {
         self.tool_registry.set_todo_items(snapshot.todos);
         self.tool_registry.set_transcript_history(self.transcript_history.clone());
         self.plan_mode = snapshot.plan_mode;
-        self.config.select_provider(&snapshot.provider);
+        self.goal = snapshot.goal;
+        self.pending_goal_evaluation = false;
         self.config.model = snapshot.model;
         self.config.remember_model();
         let _ = self.config.save();
@@ -1227,6 +1250,7 @@ impl App {
                 .then(|| self.project_instructions.clone()),
             todos: self.tool_registry.todo_items(),
             plan_mode: self.plan_mode,
+            goal: self.goal.clone(),
         };
         session::save(path, &snapshot)?;
         self.session_messages_at_save = self.messages.len();
@@ -1552,6 +1576,40 @@ impl App {
                 } else {
                     "AUTO REVIEW OFF: normal per-group permissions restored (ASK remains manual; ALLOW and REVIEW retain their configured behavior).".to_string()
                 });
+            }
+            crate::commands::CommandId::Goal => {
+                match arg.trim() {
+                    "" | "status" => {
+                        let message = match &self.goal {
+                            Some(goal) => format!("Persistent goal: {}\nStatus: {}\nAttempt: {}\nRemaining: {}", goal.goal, goal.status, goal.attempt, if goal.last_remaining.is_empty() { "unknown".into() } else { goal.last_remaining.join("; ") }),
+                            None => "No persistent goal is active.".to_string(),
+                        };
+                        self.add_message("system", message);
+                    }
+                    "clear" | "cancel" | "off" => {
+                        self.goal = None;
+                        self.pending_goal_evaluation = false;
+                        self.add_message("system", "Persistent goal cancelled.");
+                        let _ = self.flush_session();
+                    }
+                    goal if !goal.is_empty() => {
+                        self.goal = Some(session::GoalState {
+                            goal: goal.to_string(),
+                            status: "active".into(),
+                            constraints: Vec::new(),
+                            attempt: 0,
+                            last_progress: None,
+                            last_remaining: Vec::new(),
+                        });
+                        self.pending_goal_evaluation = false;
+                        self.add_message("system", format!("Persistent goal active: {}", goal));
+                        let _ = self.flush_session();
+                        if self.state == EngineState::Idle {
+                            self.trigger_generation(tx);
+                        }
+                    }
+                    _ => {}
+                }
             }
             crate::commands::CommandId::Help => self.add_message("system", crate::commands::help()),
             crate::commands::CommandId::Compact => {
@@ -2274,6 +2332,7 @@ impl App {
             (self.input_buffer.clone(), self.draft_attachments.clone()),
         );
         self.messages.clear();
+        self.transcript_history.clear();
         self.session_instruction = None;
         self.session_capabilities.clear();
         self.session_tool_profile = None;
@@ -2290,6 +2349,8 @@ impl App {
         self.tool_registry.todo_clear().ok();
         self.tool_registry.clear_discovered_tools();
         self.pending_todo_notice = None;
+        self.goal = None;
+        self.pending_goal_evaluation = false;
         self.session_path = session::new_session_path(&self.config.session_name);
         if let Err(error) = self.acquire_session_lock() {
             self.set_status(format!("Could not lock new session: {error}"));
@@ -2546,6 +2607,83 @@ impl App {
         ((serialized_bytes as u64) / 4).max(1)
     }
 
+    pub fn start_goal_evaluation(&mut self, tx: UnboundedSender<AppEvent>) {
+        let Some(goal) = self.goal.clone().filter(|goal| goal.status == "active") else {
+            return;
+        };
+        if self.pending_goal_evaluation || goal.attempt >= 12 {
+            return;
+        }
+        self.pending_goal_evaluation = true;
+        self.set_status("Evaluating persistent goal...");
+        let client = self.client.clone();
+        let model = self.config.model.clone();
+        let messages = self.messages.clone();
+        let epoch = self.stream_epoch;
+        tokio::spawn(async move {
+            let result = crate::auto_review::evaluate_goal(&client, &model, &goal, &messages).await;
+            let _ = tx.send(AppEvent::GoalEvaluated(epoch, result));
+        });
+    }
+
+    pub fn handle_goal_evaluation(
+        &mut self,
+        epoch: u64,
+        result: Result<crate::auto_review::GoalDecision, String>,
+        tx: UnboundedSender<AppEvent>,
+    ) {
+        if epoch != self.stream_epoch || self.goal.is_none() {
+            return;
+        }
+        self.pending_goal_evaluation = false;
+        match result {
+            Ok(decision) => {
+                let status = match decision.status {
+                    crate::auto_review::GoalStatus::Achieved => "achieved",
+                    crate::auto_review::GoalStatus::Continue => "active",
+                    crate::auto_review::GoalStatus::Blocked => "blocked",
+                };
+                let attempt_limit_reached = if let Some(goal) = self.goal.as_mut() {
+                    goal.last_remaining = decision.remaining.clone();
+                    goal.last_progress = Some(decision.reason.clone());
+                    if status == "active" {
+                        goal.attempt = goal.attempt.saturating_add(1);
+                    }
+                    goal.status = status.into();
+                    status == "active" && goal.attempt >= 12
+                } else {
+                    false
+                };
+                if attempt_limit_reached {
+                    if let Some(goal) = self.goal.as_mut() {
+                        goal.status = "blocked".into();
+                    }
+                    self.add_message("system", "Goal stopped after reaching the autonomous attempt limit.");
+                } else if status == "achieved" {
+                    self.set_status("Persistent goal achieved");
+                    self.add_message("system", format!("Goal achieved: {}", decision.reason));
+                } else if status == "blocked" {
+                    self.set_status("Persistent goal blocked");
+                    self.add_message("system", format!("Goal blocked: {}", decision.reason));
+                } else {
+                    self.add_message("system", format!("Goal continues: {}", decision.remaining.join("; ")));
+                    self.state = EngineState::Idle;
+                    let _ = self.flush_session();
+                    self.trigger_generation(tx);
+                    return;
+                }
+            }
+            Err(error) => {
+                if let Some(goal) = self.goal.as_mut() {
+                    goal.last_progress = Some(error.clone());
+                    goal.status = "blocked".into();
+                }
+                self.add_message("system", format!("Goal evaluation unavailable: {error}"));
+            }
+        }
+        let _ = self.flush_session();
+    }
+
     pub fn cancel_generation(&mut self) {
         if let Some(id) = self.interaction.request_task.take() {
             self.tool_registry.tasks.finish(&id, "cancelled");
@@ -2608,6 +2746,7 @@ impl App {
                 let policy = self.effective_permission_mode(
                     self.tool_registry.permission_group(&pending.tool_name),
                 );
+                let session_allowed = self.session_allowed_tools.contains(&pending.tool_name);
                 if policy == PermissionMode::Deny || (self.plan_mode && pending.preview.is_mutation)
                 {
                     self.reject_tool_call(
@@ -2617,7 +2756,7 @@ impl App {
                         "Current policy blocks this action".into(),
                         tx,
                     );
-                } else if policy == PermissionMode::Allow
+                } else if session_allowed || policy == PermissionMode::Allow
                     || (policy == PermissionMode::Review
                         && result.as_ref().is_ok_and(|d| d.may_approve()))
                 {
@@ -2724,17 +2863,27 @@ impl App {
 
                 if let Some(tool) = self.tool_registry.get(&name) {
                     let mut preview = tool.generate_preview(&args);
-                    if preview.reason.is_none() {
-                        // Use public narration only, never private reasoning or invented intent.
-                        preview.reason = self
-                            .messages
-                            .iter()
-                            .rev()
-                            .take_while(|m| m.role != "user")
-                            .find(|m| m.role == "model" && !m.content.trim().is_empty())
-                            .map(|m| m.content.clone());
-                    }
-                    let permission_group = self.tool_registry.permission_group(&name);
+                    if preview.is_noop {
+                        self.state = EngineState::ExecutingTool;
+                        let _ = tx.send(AppEvent::ToolExecutionResult {
+                            epoch: self.stream_epoch,
+                            tool_name: name,
+                            call_id: id,
+                            result: Ok("{\"changed\":false,\"reason\":\"Requested mutation produces no effective change.\"}".into()),
+                        });
+                        return;
+                    } else {
+                        if preview.reason.is_none() {
+                            // Use public narration only, never private reasoning or invented intent.
+                            preview.reason = self
+                                .messages
+                                .iter()
+                                .rev()
+                                .take_while(|m| m.role != "user")
+                                .find(|m| m.role == "model" && !m.content.trim().is_empty())
+                                .map(|m| m.content.clone());
+                        }
+                        let permission_group = self.tool_registry.permission_group(&name);
                     let permission_mode = self.effective_permission_mode(permission_group);
 
                     if self.plan_mode && preview.is_mutation {
@@ -2760,9 +2909,8 @@ impl App {
                             ),
                             tx,
                         );
-                    } else if permission_mode == PermissionMode::Allow
-                        || (permission_mode != PermissionMode::Review
-                            && self.session_allowed_tools.contains(&name))
+                    } else if self.session_allowed_tools.contains(&name)
+                        || permission_mode == PermissionMode::Allow
                     {
                         self.execute_tool(self.stream_epoch, name, id, args, tx);
                     } else if permission_mode == PermissionMode::Review {
@@ -2794,6 +2942,7 @@ impl App {
                         } else {
                             self.queued_tool_calls.push_back(pending);
                         }
+                    }
                     }
                 } else {
                     self.messages.pop();
@@ -2868,6 +3017,9 @@ impl App {
                         self.set_status("Plan ready for review");
                     } else {
                         self.set_status(format!("Done ({})", reason));
+                        if self.goal.as_ref().is_some_and(|goal| goal.status == "active") {
+                            self.start_goal_evaluation(tx.clone());
+                        }
                     }
                 }
                 self.stream_start_time = None;
@@ -2906,7 +3058,14 @@ impl App {
 
     fn start_auto_review(&mut self, pending: PendingToolCall, tx: UnboundedSender<AppEvent>) {
         let client = self.client.clone();
-        let context = crate::auto_review::review_context(&self.messages);
+        let permission_group = self.tool_registry.permission_group(&pending.tool_name);
+        let permission_mode = self.effective_permission_mode(permission_group);
+        let context = crate::auto_review::review_context(&self.messages).map(|context| {
+            format!(
+                "{context}\n{{\"applicable_permission_policy\":{{\"group\":\"{permission_group}\",\"mode\":\"{}\"}}}}",
+                permission_mode.as_str()
+            )
+        });
         let root = self.tool_registry.working_dir();
         self.state = if self.pending_tool_call.is_some() {
             EngineState::AwaitingHitlApproval
@@ -2949,11 +3108,7 @@ impl App {
         tx: UnboundedSender<AppEvent>,
     ) {
         if let Some(pending) = self.pending_tool_call.take() {
-            if whitelist_for_session
-                && self.effective_permission_mode(
-                    self.tool_registry.permission_group(&pending.tool_name),
-                ) != PermissionMode::Review
-            {
+            if whitelist_for_session {
                 self.session_allowed_tools.insert(pending.tool_name.clone());
             }
             self.execute_tool(
@@ -3560,7 +3715,7 @@ impl App {
 
         self.stream_epoch += 1;
         let epoch = self.stream_epoch;
-        self.set_status("Compacting: one request, 60-second deadline (Esc cancels)...");
+        self.set_status("Compacting: one request (Esc cancels)...");
         self.state = EngineState::Compacting;
         self.add_message(
             "system",
@@ -3572,7 +3727,7 @@ impl App {
 
         let transcript = compaction_transcript(&self.messages);
 
-        let prompt = format!("Summarize this conversation for continuation.\n\nBEGIN CONVERSATION TRANSCRIPT\n{}\nEND CONVERSATION TRANSCRIPT", transcript);
+        let prompt = format!("Summarize this conversation for continuation.\n\nPERSISTENT GOAL STATE\n{}\n\nBEGIN CONVERSATION TRANSCRIPT\n{}\nEND CONVERSATION TRANSCRIPT", self.goal.as_ref().map(|goal| serde_json::to_string(goal).unwrap_or_default()).unwrap_or_else(|| "(none)".into()), transcript);
 
         let request = crate::client::types::GenerateContentRequest {
             contents: vec![Content {
@@ -3591,7 +3746,7 @@ impl App {
             }),
             generation_config: Some(GenerationConfig {
                 temperature: Some(0.2),
-                max_output_tokens: Some(2048),
+                max_output_tokens: Some(8192),
                 thinking_config: None,
                 reasoning_effort: Some("low".into()),
                 extra: None,
@@ -3603,7 +3758,7 @@ impl App {
         let client = self.client.clone();
         let model = self.config.model.clone();
         self.active_stream_task = Some(tokio::spawn(async move {
-            let res = client.generate_bounded(&model, &request, 60).await;
+            let res = client.generate_content(&model, &request).await;
             let _ = tx.send(AppEvent::CompactionFinished(epoch, res));
         }));
     }
@@ -3843,6 +3998,7 @@ fn attachment_name(attachment: &DraftAttachment) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{truncate_tool_output, App, Attachment, ChatMessage, MAX_TOOL_RESULT_CHARS};
+    use crate::tools::Tool;
     use crate::client::types::{FunctionCallPayload, FunctionResponsePayload, Part};
     use crate::config::AppConfig;
     use serde_json::json;
@@ -3885,8 +4041,38 @@ mod tests {
                 command: None,
                 diff_hunks: vec![],
                 is_mutation: true,
+                is_noop: false,
             },
         }
+    }
+
+    #[tokio::test]
+    async fn persistent_goal_is_in_prompt_and_can_be_cancelled() {
+        let mut app = App::new(AppConfig::default(), "test".into());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.handle_slash_command("/goal Recover the packet format", tx.clone());
+        assert!(app.effective_system_instruction().contains("Recover the packet format"));
+        assert_eq!(app.goal.as_ref().unwrap().status, "active");
+        app.handle_slash_command("/goal cancel", tx);
+        assert!(app.goal.is_none());
+    }
+
+    #[test]
+    fn proven_noop_file_previews_are_not_mutations() {
+        let root = std::env::temp_dir().join(format!("holiday-noop-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("sample.txt");
+        std::fs::write(&path, "same\n").unwrap();
+        let cwd = std::sync::Arc::new(std::sync::Mutex::new(root.clone()));
+        let read = crate::tools::fs::ReadFileTool::new(cwd.clone());
+        let cache = read.cache();
+        let write = crate::tools::fs::WriteFileTool::new(cwd.clone(), cache.clone());
+        let edit = crate::tools::fs::EditFileTool::new(cwd, cache);
+        let write_preview = write.generate_preview(&json!({"path":"sample.txt","content":"same\n"}));
+        assert!(write_preview.is_noop);
+        let edit_preview = edit.generate_preview(&json!({"path":"sample.txt","old_string":"same","new_string":"same"}));
+        assert!(edit_preview.is_noop);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

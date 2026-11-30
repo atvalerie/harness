@@ -175,6 +175,7 @@ impl Tool for WebSearchTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: false,
+            is_noop: false,
         }
     }
 
@@ -299,6 +300,7 @@ impl Tool for WebFetchTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: false,
+            is_noop: false,
         }
     }
 
@@ -424,6 +426,7 @@ impl Tool for WeatherTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: false,
+            is_noop: false,
         }
     }
 

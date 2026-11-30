@@ -84,6 +84,7 @@ pub struct ToolPreview {
     pub command: Option<String>,
     pub diff_hunks: Vec<DiffHunk>,
     pub is_mutation: bool,
+    pub is_noop: bool,
 }
 
 #[async_trait]
@@ -91,6 +92,9 @@ pub trait Tool: Send + Sync {
     fn name(&self) -> &'static str;
     fn description(&self) -> &'static str;
     fn parameters_schema(&self) -> serde_json::Value;
+    fn declared_risk(&self) -> Option<ToolRisk> {
+        None
+    }
     fn generate_preview(&self, args: &serde_json::Value) -> ToolPreview;
     async fn execute(&self, args: serde_json::Value) -> Result<String, String>;
 }
@@ -263,6 +267,7 @@ impl Tool for SearchToolsTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: false,
+            is_noop: false,
         }
     }
 
@@ -837,6 +842,7 @@ impl Tool for TodoTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: false,
+            is_noop: false,
         }
     }
 

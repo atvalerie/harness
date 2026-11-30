@@ -60,6 +60,7 @@ impl Tool for SearchFilesTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: false,
+            is_noop: false,
         }
     }
 
@@ -193,6 +194,7 @@ impl Tool for FindSymbolsTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: false,
+            is_noop: false,
         }
     }
 
@@ -323,6 +325,7 @@ impl Tool for SearchHistoryTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: false,
+            is_noop: false,
         }
     }
 
@@ -431,6 +434,7 @@ impl Tool for ReadHistoryTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: false,
+            is_noop: false,
         }
     }
 
@@ -512,6 +516,7 @@ impl Tool for ListSessionsTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: false,
+            is_noop: false,
         }
     }
 
@@ -587,6 +592,7 @@ impl Tool for SearchSessionsTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: false,
+            is_noop: false,
         }
     }
 
@@ -694,6 +700,7 @@ impl Tool for ReadSessionTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: false,
+            is_noop: false,
         }
     }
 

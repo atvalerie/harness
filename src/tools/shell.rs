@@ -110,6 +110,7 @@ impl Tool for RunCommandTool {
             command: Some(command.to_string()),
             diff_hunks: Vec::new(),
             is_mutation: true,
+            is_noop: false,
         }
     }
 

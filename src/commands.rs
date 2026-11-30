@@ -51,6 +51,7 @@ pub enum CommandId {
     Interrupt,
     Editor,
     History,
+    Goal,
     Jump,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +84,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         description: "Jump to message number, prev/next turn, or latest error",
         arguments: Arguments::Optional,
+        idle_only: false,
+    },
+    CommandSpec {
+        id: CommandId::Goal,
+        name: "/goal",
+        aliases: &[],
+        description: "Set or inspect a persistent objective; active goals continue until achieved or blocked",
+        arguments: Arguments::Text,
         idle_only: false,
     },
     CommandSpec {

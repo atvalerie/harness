@@ -31,6 +31,10 @@ pub(super) trait ProviderAdapter: Send + Sync {
 
     fn uses_responses(&self, protocol: ProviderProtocol, model: &str, base_url: &str) -> bool;
 
+    fn responses_require_stream(&self) -> bool {
+        false
+    }
+
     fn customize_responses_payload(&self, _payload: &mut Value) {}
 
     fn models_url(&self, base_url: &str) -> String;
@@ -190,6 +194,10 @@ impl ProviderAdapter for CodexAdapter {
         true
     }
 
+    fn responses_require_stream(&self) -> bool {
+        true
+    }
+
     fn customize_responses_payload(&self, payload: &mut Value) {
         payload["store"] = Value::Bool(false);
         payload["tool_choice"] = Value::String("auto".to_string());
@@ -313,6 +321,7 @@ mod tests {
         });
         CodexAdapter.customize_responses_payload(&mut payload);
 
+        assert!(CodexAdapter.responses_require_stream());
         assert_eq!(payload["store"], false);
         assert_eq!(payload["tool_choice"], "auto");
         assert_eq!(payload["parallel_tool_calls"], true);

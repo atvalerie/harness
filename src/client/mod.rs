@@ -651,6 +651,9 @@ impl AiClient {
         model: &str,
         request: &GenerateContentRequest,
     ) -> Result<String, String> {
+        if self.uses_responses(model) && self.responses_require_stream() {
+            return self.generate_openai_streaming(model, request).await;
+        }
         let mut accounting = self.usage_attempt(model, "non_stream");
         if self.uses_responses(model) {
             let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
@@ -701,6 +704,56 @@ impl AiClient {
             .ok_or_else(|| "No text output produced by model".to_string())
     }
 
+    async fn generate_openai_streaming(
+        &self,
+        model: &str,
+        request: &GenerateContentRequest,
+    ) -> Result<String, String> {
+        let mut accounting = self.usage_attempt(model, "stream");
+        accounting.status = "failed".into();
+        let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
+        let mut payload = openai::responses_request_payload(model, request, true);
+        self.adapter.customize_responses_payload(&mut payload);
+        let response = self
+            .authorize(self.client.post(&url).json(&payload))
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {}", e))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(format_api_error(Some(status.as_u16()), &body));
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let parser = tokio::spawn(openai::stream_responses_response(response, tx));
+        let mut output = String::new();
+        let mut error = None;
+        while let Some(signal) = rx.recv().await {
+            match signal {
+                StreamSignal::TextDelta(text) => output.push_str(&text),
+                StreamSignal::Usage { details, .. } => accounting.usage.merge(&details),
+                StreamSignal::Finished { .. } => {
+                    accounting.status = "completed".into();
+                    break;
+                }
+                StreamSignal::Error(message) => {
+                    error = Some(message);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let _ = parser.await;
+        if let Some(error) = error {
+            return Err(error);
+        }
+        if output.is_empty() {
+            return Err("No text output produced by Responses API".to_string());
+        }
+        Ok(output)
+    }
+
     async fn list_openai_models(&self) -> Result<Vec<ModelInfo>, String> {
         let url = self.adapter.models_url(&self.base_url);
         let response = self
@@ -732,6 +785,10 @@ impl AiClient {
     fn uses_responses(&self, model: &str) -> bool {
         self.adapter
             .uses_responses(self.protocol, model, &self.base_url)
+    }
+
+    fn responses_require_stream(&self) -> bool {
+        self.adapter.responses_require_stream()
     }
 }
 

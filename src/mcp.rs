@@ -70,9 +70,43 @@ fn unique_provider_safe_tool_name(raw: &str, used_names: &mut HashSet<String>) -
     }
 }
 
-/// Classifies the known Lightpanda mutation tools while keeping unknown MCP
-/// tools conservative. Read-only browser inspection should not require a
-/// host-side approval; page mutations and local artifact writes should.
+fn configured_tool_risk(name: &str) -> Option<ToolRisk> {
+    Some(match name {
+        "read_only" => ToolRisk::ReadOnly,
+        "workspace_write" => ToolRisk::WorkspaceWrite,
+        "destructive" => ToolRisk::Destructive,
+        "host_execution" => ToolRisk::HostExecution,
+        "external_side_effect" => ToolRisk::ExternalSideEffect,
+        "agent_control" => ToolRisk::AgentControl,
+        "session_state" => ToolRisk::SessionState,
+        _ => return None,
+    })
+}
+
+fn metadata_tool_risk(tool: &Value) -> Option<ToolRisk> {
+    tool.get("annotations")
+        .and_then(Value::as_object)
+        .and_then(|annotations| annotations.get("readOnlyHint"))
+        .and_then(Value::as_bool)
+        .filter(|read_only| *read_only)
+        .map(|_| ToolRisk::ReadOnly)
+}
+
+fn configured_or_metadata_risk(
+    config: &McpServerConfig,
+    original_name: &str,
+    tool: &Value,
+) -> Option<ToolRisk> {
+    config
+        .tool_risks
+        .get(original_name)
+        .and_then(|risk| configured_tool_risk(risk))
+        .or_else(|| metadata_tool_risk(tool))
+}
+
+/// Classifies only known integration behavior. Unknown MCP tools remain
+/// consequential unless the server configuration or MCP metadata declares a
+/// narrower risk, preventing unsafe inference from arbitrary tool names.
 pub fn tool_risk(name: &str) -> ToolRisk {
     match name.rsplit("__").next().unwrap_or(name) {
         "click" | "fill" | "evaluate" | "press" | "selectOption" | "setChecked" | "save"
@@ -375,6 +409,7 @@ struct McpTool {
     description: &'static str,
     original_name: String,
     schema: Value,
+    risk: Option<ToolRisk>,
     connection: Arc<McpConnection>,
 }
 
@@ -389,6 +424,9 @@ impl Tool for McpTool {
     fn parameters_schema(&self) -> Value {
         self.schema.clone()
     }
+    fn declared_risk(&self) -> Option<ToolRisk> {
+        self.risk
+    }
     fn generate_preview(&self, args: &Value) -> ToolPreview {
         ToolPreview {
             title: format!("MCP: {}", self.public_name),
@@ -397,7 +435,11 @@ impl Tool for McpTool {
             expected_effect: None,
             command: None,
             diff_hunks: Vec::<DiffHunk>::new(),
-            is_mutation: true,
+            is_mutation: self
+                .risk
+                .map(|risk| !matches!(risk, ToolRisk::ReadOnly))
+                .unwrap_or(true),
+            is_noop: false,
         }
     }
     async fn execute(&self, args: Value) -> Result<String, String> {
@@ -588,11 +630,13 @@ async fn connect_server(
             .get("inputSchema")
             .cloned()
             .unwrap_or_else(|| json!({"type":"object"}));
+        let risk = configured_or_metadata_risk(config, &original_name, tool);
         tools.push(Arc::new(McpTool {
             public_name,
             description,
             original_name,
             schema,
+            risk,
             connection: connection.clone(),
         }));
     }

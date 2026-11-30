@@ -465,6 +465,7 @@ impl crate::tools::Tool for AgentTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: false,
+            is_noop: false,
         }
     }
 

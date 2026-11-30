@@ -246,7 +246,9 @@ async fn attach_mcp_tools(app: &mut App) {
         app.add_message("system", format!("MCP connection failed: {error}"));
     }
     for tool in mcp_tools {
-        let risk = mcp::tool_risk(tool.name());
+        let risk = tool
+            .declared_risk()
+            .unwrap_or_else(|| mcp::tool_risk(tool.name()));
         app.tool_registry.register_with_descriptor(
             tool,
             tools::ToolDescriptor::lazy(tools::ToolCategory::Integrations, risk),
@@ -726,6 +728,7 @@ async fn run_headless_jsonl(
                     && app.state == EngineState::Idle
                     && app.pending_tool_call.is_none()
                     && app.pending_tool_executions == 0
+            && !app.pending_goal_evaluation
                 {
                     break;
                 }
@@ -798,6 +801,18 @@ async fn run_headless_jsonl(
                     break;
                 }
                 generation_finished = false;
+            }
+            AppEvent::GoalEvaluated(epoch, result) => {
+                emit_jsonl(
+                    &run_id,
+                    &mut sequence,
+                    "goal_evaluation",
+                    json!({"result": result}),
+                )?;
+                app.handle_goal_evaluation(epoch, result, event_tx.clone());
+                if app.state == EngineState::Streaming {
+                    generation_finished = false;
+                }
             }
             AppEvent::SystemNotification(message) => emit_jsonl(
                 &run_id,
@@ -926,6 +941,10 @@ async fn run_text_generation(
                 app.handle_compaction_result(epoch, result, tx.clone());
                 saw_finished = app.state == EngineState::Idle;
             }
+            AppEvent::GoalEvaluated(epoch, result) => {
+                app.handle_goal_evaluation(epoch, result, tx.clone());
+                saw_finished = app.state == EngineState::Idle && !app.pending_goal_evaluation;
+            }
             AppEvent::SystemNotification(message) => eprintln!("{}", message),
             AppEvent::ModelsFetched { .. }
             | AppEvent::Paste(_)
@@ -939,6 +958,7 @@ async fn run_text_generation(
             && app.state == EngineState::Idle
             && app.pending_tool_call.is_none()
             && app.pending_tool_executions == 0
+            && !app.pending_goal_evaluation
         {
             break;
         }
@@ -1537,6 +1557,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     AppEvent::ProviderUsageFetched(result) => {
                         app.provider_limits = result.ok();
+                    }
+                    AppEvent::GoalEvaluated(epoch, result) => {
+                        app.handle_goal_evaluation(epoch, result, tx.clone());
                     }
                     AppEvent::ModelsFetched { epoch, result, interactive } if epoch == app.models_epoch => {
                         match result {

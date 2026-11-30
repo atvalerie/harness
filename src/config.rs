@@ -136,6 +136,11 @@ pub struct McpServerConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Optional per-tool risk overrides. Keys are the original MCP tool names.
+    /// Values are read_only, workspace_write, destructive, host_execution,
+    /// external_side_effect, agent_control, or session_state.
+    #[serde(default)]
+    pub tool_risks: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }

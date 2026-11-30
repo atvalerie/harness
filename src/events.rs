@@ -59,5 +59,6 @@ pub enum AppEvent {
         interactive: bool,
     },
     CompactionFinished(u64, Result<String, String>),
+    GoalEvaluated(u64, Result<crate::auto_review::GoalDecision, String>),
     ProviderUsageFetched(Result<String, String>),
 }

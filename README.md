@@ -506,11 +506,10 @@ systems still need end-to-end verification before a release.
 
 ### Bounded compaction and unattended review
 
-Compaction now makes **one request**, with no automatic retry or model fallback and a
-**60-second total deadline**. A 504 may mean the provider is still processing the
-request; retry explicitly with `/compact` rather than silently duplicating it.
-Esc cancels the local task; late results cannot overwrite the conversation. Failure,
-empty output, or an incomplete checkpoint retains the original history. The handoff
+Compaction now makes **one request**, with no automatic retry or model fallback and
+no client-imposed total deadline. Esc cancels the local task; late results cannot
+overwrite the conversation. Failure, empty output, or an incomplete checkpoint retains
+the original history. The handoff
 prompt prioritizes authorization, the next step, verification evidence and pending
 non-idempotent operations. Local cancellation cannot guarantee provider cancellation.
 

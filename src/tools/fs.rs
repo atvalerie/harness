@@ -162,6 +162,7 @@ impl Tool for ReadFileTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: false,
+            is_noop: false,
         }
     }
 
@@ -211,7 +212,6 @@ impl Tool for ReadFileTool {
 
         let content = fs::read_to_string(&path)
             .map_err(|e| format!("Failed to read file '{}': {}", path.display(), e))?;
-
         let result = if let (Some(start_line), Some(max_lines)) = (start_line_opt, max_lines_opt) {
             let lines: Vec<&str> = content.lines().collect();
             let total = lines.len();
@@ -309,6 +309,7 @@ impl Tool for ListDirectoryTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: false,
+            is_noop: false,
         }
     }
 
@@ -461,6 +462,7 @@ impl Tool for StatPathTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: false,
+            is_noop: false,
         }
     }
 
@@ -541,6 +543,7 @@ impl Tool for CreateDirectoryTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: true,
+            is_noop: false,
         }
     }
 
@@ -609,6 +612,7 @@ impl Tool for MovePathTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: true,
+            is_noop: false,
         }
     }
 
@@ -702,6 +706,7 @@ impl Tool for DeletePathTool {
             command: None,
             diff_hunks: Vec::new(),
             is_mutation: true,
+            is_noop: false,
         }
     }
 
@@ -782,15 +787,16 @@ impl Tool for WriteFileTool {
             .and_then(|v| v.as_str())
             .unwrap_or("<unknown>");
         let new_content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
-
         let path = resolve_path(path_str, &working_dir_path(&self.cwd));
-        let old_content = if path.exists() {
-            fs::read_to_string(&path).unwrap_or_default()
-        } else {
-            String::new()
-        };
-
         let is_new_file = !path.exists();
+        let (old_content, old_content_known) = if is_new_file {
+            (String::new(), true)
+        } else {
+            match fs::read_to_string(&path) {
+                Ok(content) => (content, true),
+                Err(_) => (String::new(), false),
+            }
+        };
         let diff = TextDiff::from_lines(old_content.as_str(), new_content);
         let mut diff_hunks = Vec::new();
 
@@ -825,7 +831,6 @@ impl Tool for WriteFileTool {
                 new_content.lines().count()
             )
         };
-
         ToolPreview {
             title: "Write File (Diff Review)".to_string(),
             details: vec![format!("Target: {}", path.display()), summary],
@@ -834,6 +839,7 @@ impl Tool for WriteFileTool {
             command: None,
             diff_hunks,
             is_mutation: true,
+            is_noop: old_content_known && !is_new_file && old_content == new_content,
         }
     }
 
@@ -849,6 +855,9 @@ impl Tool for WriteFileTool {
             .ok_or_else(|| "Missing required parameter 'content'".to_string())?;
 
         let path = resolve_path(path_str, &working_dir_path(&self.cwd));
+        if path.exists() && fs::read_to_string(&path).map(|current| current == content).unwrap_or(false) {
+            return Ok(format!("{{\"changed\":false,\"reason\":\"Requested content already matches {}\"}}", path.display()));
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
@@ -864,7 +873,7 @@ impl Tool for WriteFileTool {
         }
 
         Ok(format!(
-            "Successfully wrote {} bytes to {}",
+            "Successfully wrote {} bytes to {} ({{\"changed\":true}})",
             content.len(),
             path.display()
         ))
@@ -927,8 +936,10 @@ impl Tool for EditFileTool {
             .unwrap_or(false);
         let path = resolve_path(path_str, &working_dir_path(&self.cwd));
         let source = fs::read_to_string(&path).unwrap_or_default();
-        let (updated, occurrences) = apply_exact_edit(&source, old_string, new_string, replace_all)
-            .unwrap_or_else(|_| (source.clone(), 0));
+        let (updated, occurrences, edit_known) = match apply_exact_edit(&source, old_string, new_string, replace_all) {
+            Ok((updated, occurrences)) => (updated, occurrences, true),
+            Err(_) => (source.clone(), 0, false),
+        };
         let diff = TextDiff::from_lines(&source, &updated);
         let mut diff_hunks = Vec::new();
         for group in diff.grouped_ops(3) {
@@ -954,12 +965,14 @@ impl Tool for EditFileTool {
                 format!("Target: {}", path.display()),
                 format!("Exact replacements: {}", occurrences),
                 format!("Replace all: {}", replace_all),
+                if edit_known && updated == source { "Effective change: none".to_string() } else { "Effective change: file content changes or could not be determined".to_string() },
             ],
             reason: None,
             expected_effect: None,
             command: None,
             diff_hunks,
             is_mutation: true,
+            is_noop: edit_known && updated == source,
         }
     }
 
@@ -991,13 +1004,16 @@ impl Tool for EditFileTool {
             .map_err(|e| format!("Failed to read file '{}': {}", path.display(), e))?;
         let (updated, occurrences) =
             apply_exact_edit(&source, old_string, new_string, replace_all)?;
+        if updated == source {
+            return Ok(format!("{{\"changed\":false,\"reason\":\"Requested replacement already matches {}\"}}", path.display()));
+        }
         fs::write(&path, updated)
             .map_err(|e| format!("Failed to write file '{}': {}", path.display(), e))?;
         if let Some(cache) = &self.read_cache {
             cache.invalidate(&path);
         }
         Ok(format!(
-            "Applied {} exact replacement{} to {}",
+            "Applied {} exact replacement{} to {} ({{\"changed\":true}})",
             occurrences,
             if occurrences == 1 { "" } else { "s" },
             path.display()
